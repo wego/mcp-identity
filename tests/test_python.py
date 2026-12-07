@@ -79,6 +79,12 @@ class VerifierTest(unittest.TestCase):
         STATE["keys"] = [pb, pa]
         self.assertEqual(self.code(lambda: v.verify("Bearer " + jwt.encode(_claims(), b, "ES256", headers={"kid": "b"}))), "ok")
 
+    def test_rotation_right_after_host_boot(self):
+        # time.monotonic() counts from boot; a just-started host must still refetch.
+        import unittest.mock
+        with unittest.mock.patch("wego_mcp_identity.time.monotonic", return_value=5.0):
+            self.test_rotation_unknown_kid_refetches()
+
     def test_random_kids_cannot_force_a_fetch_per_request(self):
         a, pa = _key(kid="a")
         STATE["keys"] = [pa]

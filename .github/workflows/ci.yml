@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   typescript:
-    runs-on: github-runner-small
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -28,7 +28,7 @@ jobs:
         run: pnpm check-dist
 
   python:
-    runs-on: github-runner-small
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       matrix:
@@ -42,7 +42,7 @@ jobs:
       - run: python -m unittest discover -s tests -t . -v
 
   go:
-    runs-on: github-runner-small
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -54,7 +54,7 @@ jobs:
       - run: go test -count=1 ./...
 
   versions-match:
-    runs-on: github-runner-small
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1

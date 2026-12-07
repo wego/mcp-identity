@@ -1,6 +1,6 @@
 """Verify identity tokens issued by wego-mcp-gateway.
 
-    pip install "wego-mcp-identity @ git+https://github.com/wego/mcp-identity@v1.0.0"
+    pip install "wego-mcp-identity @ git+https://github.com/wego/mcp-identity@v1.0.1"
 
     from wego_mcp_identity import GatewayVerifier, IdentityVerifyError
 
@@ -26,7 +26,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 import jwt  # PyJWT >= 2.8
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 # JWS algs this package can verify. allowed_algs narrows this per backend.
 SUPPORTED_ALGS = ("ES256", "ES384")
@@ -95,7 +95,9 @@ class GatewayVerifier:
             timeout=10,
         )
         self._refresh_lock = threading.Lock()
-        self._last_refresh = 0.0
+        # -inf, not 0: monotonic() counts from boot, so 0 would block the
+        # first refetch for 30 s after the host starts.
+        self._last_refresh = float("-inf")
         self._issuer = expected_issuer
         self._audience = expected_audience
         self._skew = clock_skew_seconds
