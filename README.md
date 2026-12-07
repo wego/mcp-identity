@@ -57,7 +57,7 @@ Error codes are the same in every language: `missing_bearer · malformed · bad_
 
 ## Key rotation and new algorithms
 
-- **Key rotation needs nothing from you.** The JWKS is cached 5 min, and an unknown `kid` refetches it at once (at most every 30 s), so a new gateway key is picked up on its first token. A retired key stops verifying when the cache expires.
+- **Key rotation needs nothing from you.** The JWKS is cached 5 min, and an unknown `kid` refetches it at once (at most every 30 s), so a new gateway key is picked up on its first token. A retired key stops verifying when the cache expires. The 30 s limit is shared, so a flood of random `kid`s can delay a genuinely new key by up to 30 s; the gateway runbook publishes the next key 10 min before signing with it, so the normal cache refresh has it first.
 - **A new algorithm is a config change.** When the gateway announces one (e.g. ML-DSA once JOSE and Web Crypto support it), upgrade to the release that supports it and add it to your allowlist before the gateway switches. ES384 is supported for compliance; it is not post-quantum.
 - The gateway's rotation runbook: [docs/identity-header.md#key-rotation](https://github.com/wego/wego-mcp-gateway/blob/main/docs/identity-header.md#key-rotation).
 

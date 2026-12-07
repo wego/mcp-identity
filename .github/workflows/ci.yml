@@ -61,7 +61,7 @@ jobs:
       - name: package.json, pyproject.toml, Go and TS constants agree (and match the tag)
         run: |
           set -eu
-          v=$(node -p 'require("./package.json").version')
+          v=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' package.json)
           grep -q "^version = \"$v\"" pyproject.toml
           grep -q "__version__ = \"$v\"" wego_mcp_identity/__init__.py
           grep -q "const Version = \"$v\"" mcpidentity.go
