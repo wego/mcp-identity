@@ -20,6 +20,8 @@ One instance is safe to reuse across requests and threads.
 from __future__ import annotations
 
 import dataclasses
+import threading
+import time
 from typing import Any, Mapping, Optional, Sequence
 
 import jwt  # PyJWT >= 2.8
@@ -29,6 +31,15 @@ __version__ = "1.0.0"
 # JWS algs this package can verify. allowed_algs narrows this per backend.
 SUPPORTED_ALGS = ("ES256", "ES384")
 DEFAULT_ALLOWED_ALGS = ("ES256",)
+# An unknown kid refetches the JWKS at most this often.
+UNKNOWN_KID_REFETCH_SECONDS = 30.0
+
+
+def _match(jwk_set: "jwt.PyJWKSet", kid: str) -> "Optional[jwt.PyJWK]":
+    for key in jwk_set.keys:
+        if key.key_id == kid and key.public_key_use in (None, "sig"):
+            return key
+    return None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -73,22 +84,44 @@ class GatewayVerifier:
         allowed_algs: Sequence[str] = DEFAULT_ALLOWED_ALGS,
     ) -> None:
         # cache_keys=False: a key the gateway retires stops being trusted once
-        # the JWKS cache expires. PyJWKClient refetches the JWKS on an unknown
-        # kid, so a rotation is picked up at once. The User-Agent matters:
-        # Cloudflare's WAF blocks urllib's default one.
+        # the JWKS cache expires. The User-Agent matters: Cloudflare's WAF
+        # blocks urllib's default one.
         self._jwks = jwt.PyJWKClient(
             jwks_url,
             cache_keys=False,
             cache_jwk_set=True,
             lifespan=cache_ttl_seconds,
             headers={"User-Agent": f"wego-mcp-identity/{__version__}"},
+            timeout=10,
         )
+        self._refresh_lock = threading.Lock()
+        self._last_refresh = 0.0
         self._issuer = expected_issuer
         self._audience = expected_audience
         self._skew = clock_skew_seconds
         self._algs = tuple(a for a in allowed_algs if a in SUPPORTED_ALGS)
         if not self._algs:
             raise ValueError(f"allowed_algs must include one of {SUPPORTED_ALGS}")
+
+    def _key_for(self, kid: str) -> "jwt.PyJWK":
+        """Find kid in the cached JWKS. On a miss, refetch at most once every
+        UNKNOWN_KID_REFETCH_SECONDS: a gateway rotation is picked up at once,
+        but random kids can't turn every request into a JWKS fetch."""
+        try:
+            found = _match(self._jwks.get_jwk_set(), kid)
+            if found is not None:
+                return found
+            with self._refresh_lock:
+                if time.monotonic() - self._last_refresh >= UNKNOWN_KID_REFETCH_SECONDS:
+                    self._last_refresh = time.monotonic()
+                    found = _match(self._jwks.get_jwk_set(refresh=True), kid)
+        except jwt.PyJWKClientConnectionError as e:
+            raise IdentityVerifyError("jwks_unavailable", str(e)) from e
+        except jwt.PyJWTError as e:
+            raise IdentityVerifyError("unknown_kid", str(e)) from e
+        if found is None:
+            raise IdentityVerifyError("unknown_kid", f"unknown kid {kid}")
+        return found
 
     def verify_headers(self, headers: Mapping[str, Any]) -> GatewayIdentity:
         """Verify from request headers: X-Wego-Identity when the upstream owns
@@ -115,12 +148,7 @@ class GatewayVerifier:
         if not header.get("kid"):
             raise IdentityVerifyError("missing_kid", "missing kid")
 
-        try:
-            signing_key = self._jwks.get_signing_key_from_jwt(token)
-        except jwt.PyJWKClientConnectionError as e:
-            raise IdentityVerifyError("jwks_unavailable", str(e)) from e
-        except jwt.PyJWKClientError as e:
-            raise IdentityVerifyError("unknown_kid", str(e)) from e
+        signing_key = self._key_for(str(header["kid"]))
         # The key decides the alg, not the token.
         if signing_key.algorithm_name != alg:
             raise IdentityVerifyError(

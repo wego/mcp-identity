@@ -16,6 +16,7 @@ STATE = {"keys": [], "ua": ""}
 class _H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         STATE["ua"] = self.headers.get("User-Agent", "")
+        STATE["fetches"] = STATE.get("fetches", 0) + 1
         body = json.dumps({"keys": STATE["keys"]}).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
@@ -77,6 +78,18 @@ class VerifierTest(unittest.TestCase):
         v.verify("Bearer " + jwt.encode(_claims(), a, "ES256", headers={"kid": "a"}))
         STATE["keys"] = [pb, pa]
         self.assertEqual(self.code(lambda: v.verify("Bearer " + jwt.encode(_claims(), b, "ES256", headers={"kid": "b"}))), "ok")
+
+    def test_random_kids_cannot_force_a_fetch_per_request(self):
+        a, pa = _key(kid="a")
+        STATE["keys"] = [pa]
+        STATE["fetches"] = 0
+        v = self.v()
+        v.verify("Bearer " + jwt.encode(_claims(), a, "ES256", headers={"kid": "a"}))
+        for i in range(20):
+            t = jwt.encode(_claims(), a, "ES256", headers={"kid": f"random-{i}"})
+            self.assertEqual(self.code(lambda: v.verify("Bearer " + t)), "unknown_kid")
+        # One initial fetch plus at most one rate-limited refetch.
+        self.assertLessEqual(STATE["fetches"], 2)
 
     def test_retired_key_stops_verifying_after_cache_ttl(self):
         a, pa = _key(kid="a")
