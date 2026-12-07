@@ -1,6 +1,6 @@
 // Package mcpidentity verifies identity tokens issued by wego-mcp-gateway.
 //
-//	go get github.com/wego/mcp-identity@v1.0.0   // GOPRIVATE=github.com/wego/*
+//	go get github.com/wego/mcp-identity@v1.0.1   // GOPRIVATE=github.com/wego/*
 //
 //	v, err := mcpidentity.New(mcpidentity.Options{
 //	    JWKSURL:          "https://internal-mcp.wego.com/.well-known/jwks.json",
@@ -29,7 +29,7 @@ import (
 )
 
 // Version of this package.
-const Version = "1.0.0"
+const Version = "1.0.1"
 
 // supportedAlgs are the JWS algs this package can verify; AllowedAlgs narrows them.
 var supportedAlgs = map[string]bool{"ES256": true, "ES384": true}

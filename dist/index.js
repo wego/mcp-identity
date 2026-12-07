@@ -12,7 +12,7 @@
 //     // allowedAlgs: ["ES256"],  // default; add an alg when the gateway announces one
 //   });
 //   // id.email, id.groups, id.mcp, id.auth_method: trust these.
-export const VERSION = "1.0.0";
+export const VERSION = "1.0.1";
 /** Algorithms this package can verify, keyed by JWS alg. */
 const SUPPORTED_ALGS = {
     ES256: { namedCurve: "P-256", hash: "SHA-256" },

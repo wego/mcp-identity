@@ -8,9 +8,9 @@ Your backend MCP's only auth job is to call this and trust what it returns. Inst
 
 | Stack | Install | Needs |
 |---|---|---|
-| TypeScript / JS (Workers, Node ≥ 20, Deno, Lambda) | `npm i github:wego/mcp-identity#v1.0.0` (or `pnpm add`, `yarn add`) | nothing: the repo is public |
-| Python ≥ 3.10 | `pip install "wego-mcp-identity @ git+https://github.com/wego/mcp-identity@v1.0.0"` | nothing |
-| Go ≥ 1.23 | `go get github.com/wego/mcp-identity@v1.0.0` | nothing (if your `GOPRIVATE` covers `github.com/wego/*`, Go fetches straight from GitHub, which also works) |
+| TypeScript / JS (Workers, Node ≥ 20, Deno, Lambda) | `npm i github:wego/mcp-identity#v1.0.1` (or `pnpm add`, `yarn add`) | nothing: the repo is public |
+| Python ≥ 3.10 | `pip install "wego-mcp-identity @ git+https://github.com/wego/mcp-identity@v1.0.1"` | nothing |
+| Go ≥ 1.23 | `go get github.com/wego/mcp-identity@v1.0.1` | nothing (if your `GOPRIVATE` covers `github.com/wego/*`, Go fetches straight from GitHub, which also works) |
 
 ## Use
 
