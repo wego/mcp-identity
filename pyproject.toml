@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wego-mcp-identity"
+version = "1.0.0"
+description = "Verify identity tokens issued by wego-mcp-gateway"
+requires-python = ">=3.10"
+dependencies = ["pyjwt[crypto]>=2.8"]
+
+[tool.setuptools]
+packages = ["wego_mcp_identity"]
