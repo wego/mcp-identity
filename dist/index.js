@@ -12,7 +12,10 @@
 //     // allowedAlgs: ["ES256"],  // default; add an alg when the gateway announces one
 //   });
 //   // id.email, id.groups, id.mcp, id.auth_method: trust these.
-export const VERSION = "1.0.1";
+//
+// Optional (PET-710): pass identityMac: { keys: { "<kid>": "<base64url key>" }, mode: "report" | "enforce" }
+// to also check the gateway's per-backend x-wego-identity-mac header.
+export const VERSION = "1.1.0";
 /** Algorithms this package can verify, keyed by JWS alg. */
 const SUPPORTED_ALGS = {
     ES256: { namedCurve: "P-256", hash: "SHA-256" },
@@ -27,6 +30,14 @@ export class IdentityVerifyError extends Error {
         super(message);
         this.code = code;
         this.name = "IdentityVerifyError";
+    }
+}
+/** The identity MAC options are unusable (short key, bad kid or mode). A
+ *  configuration bug, not a bad request: not an IdentityVerifyError. */
+export class IdentityMacConfigError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "IdentityMacConfigError";
     }
 }
 const enc = new TextEncoder();
@@ -84,6 +95,95 @@ const keyFor = async (opts, kid) => {
         return (await fetchJwks(opts)).keys.get(kid);
     return undefined;
 };
+// ---- Identity MAC (PET-710) ------------------------------------------------
+export const IDENTITY_MAC_HEADER = "x-wego-identity-mac";
+const MAC_CONTEXT = "wego-mcp-identity-mac/v1\n";
+const MAC_KID_RE = /^[A-Za-z0-9_-]{1,32}$/;
+const B64URL_RE = /^[A-Za-z0-9_-]+$/;
+const MIN_MAC_KEY_BYTES = 32;
+/** Strict base64url decode (padding optional); null when not base64url. */
+const strictB64urlDecode = (s) => {
+    const bare = s.replace(/={1,2}$/, "");
+    if (!B64URL_RE.test(bare) || bare.length % 4 === 1)
+        return null;
+    return b64urlDecode(bare);
+};
+const b64urlEncode = (b) => {
+    let bin = "";
+    for (const x of b)
+        bin += String.fromCharCode(x);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+const importMacKey = async (kid, keyB64url) => {
+    if (!MAC_KID_RE.test(kid))
+        throw new IdentityMacConfigError(`identity MAC kid ${JSON.stringify(kid)} must match ${MAC_KID_RE}`);
+    const raw = strictB64urlDecode(keyB64url);
+    if (!raw)
+        throw new IdentityMacConfigError(`identity MAC key for kid ${kid} is not base64url`);
+    if (raw.length < MIN_MAC_KEY_BYTES) {
+        throw new IdentityMacConfigError(`identity MAC key for kid ${kid} must be at least ${MIN_MAC_KEY_BYTES} bytes`);
+    }
+    return crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+};
+/** Compute the x-wego-identity-mac header value for a compact JWT:
+ *  `v1.<kid>.<base64url(HMAC-SHA256(key, "wego-mcp-identity-mac/v1\n" + jwt))>`.
+ *  The gateway signs with the same construction; backends rarely need this
+ *  outside tests. */
+export const computeIdentityMac = async (jwt, kid, keyB64url) => {
+    const key = await importMacKey(kid, keyB64url);
+    const mac = await crypto.subtle.sign("HMAC", key, enc.encode(MAC_CONTEXT + jwt));
+    return `v1.${kid}.${b64urlEncode(new Uint8Array(mac))}`;
+};
+const loadMacConfig = async (o) => {
+    const mode = o.mode ?? "enforce";
+    if (mode !== "enforce" && mode !== "report") {
+        throw new IdentityMacConfigError(`identityMac.mode must be "enforce" or "report", got ${String(mode)}`);
+    }
+    const entries = Object.entries(o.keys ?? {});
+    if (entries.length === 0)
+        throw new IdentityMacConfigError("identityMac.keys must have at least one kid");
+    const keys = new Map();
+    for (const [kid, k] of entries)
+        keys.set(kid, await importMacKey(kid, k));
+    return { keys, mode };
+};
+/** Check the keys and mode in `identityMac` now (e.g. at startup) instead of
+ *  on the first request. Throws IdentityMacConfigError. */
+export const validateIdentityMac = async (o) => {
+    await loadMacConfig(o);
+};
+/** Constant-time check of the MAC header over the JWT that was just verified. */
+const checkIdentityMac = async (token, header, cfg) => {
+    let kid = null; // set only once the kid has passed the charset check, so logs stay clean
+    try {
+        if (!header)
+            throw new IdentityVerifyError("bad_mac", "missing identity MAC header");
+        const parts = header.split(".");
+        if (parts.length !== 3 || parts[0] !== "v1")
+            throw new IdentityVerifyError("malformed", "malformed identity MAC header");
+        const [, k, macB64] = parts;
+        if (!MAC_KID_RE.test(k))
+            throw new IdentityVerifyError("malformed", "malformed identity MAC kid");
+        kid = k;
+        const mac = strictB64urlDecode(macB64);
+        // 32 bytes, canonical encoding (no padding, no stray trailing bits).
+        if (!mac || mac.length !== 32 || b64urlEncode(mac) !== macB64) {
+            throw new IdentityVerifyError("malformed", "malformed identity MAC value");
+        }
+        const key = cfg.keys.get(k);
+        if (!key)
+            throw new IdentityVerifyError("bad_mac", "unknown identity MAC kid");
+        const ok = await crypto.subtle.verify("HMAC", key, mac, enc.encode(MAC_CONTEXT + token));
+        if (!ok)
+            throw new IdentityVerifyError("bad_mac", "identity MAC mismatch");
+    }
+    catch (e) {
+        if (!(e instanceof IdentityVerifyError) || cfg.mode === "enforce")
+            throw e;
+        // report mode: one line, never the token, key or MAC value.
+        console.warn(`wego-mcp-identity: identity MAC check failed (report mode, accepted): code=${e.code} kid=${kid ?? "-"}`);
+    }
+};
 /** Pull the identity JWT from a request: X-Wego-Identity when the upstream
  *  owns Authorization (SigV4, static bearer), else Authorization: Bearer. */
 export const identityTokenFrom = (headers) => {
@@ -93,7 +193,11 @@ export const identityTokenFrom = (headers) => {
     const auth = headers.get("authorization");
     return auth?.startsWith("Bearer ") ? auth.slice(7) : null;
 };
-export const verifyGatewayToken = async (token, opts) => {
+/** `macHeader` is the x-wego-identity-mac value; only read when
+ *  `opts.identityMac` is set (verifyGatewayIdentity passes it for you). */
+export const verifyGatewayToken = async (token, opts, macHeader) => {
+    // Config problems surface on every call, before any token is looked at.
+    const mac = opts.identityMac ? await loadMacConfig(opts.identityMac) : null;
     const [headerB64, claimsB64, sigB64] = token.split(".");
     if (!headerB64 || !claimsB64 || !sigB64)
         throw new IdentityVerifyError("malformed", "malformed JWT");
@@ -143,13 +247,15 @@ export const verifyGatewayToken = async (token, opts) => {
     if (claims.aud !== opts.expectedAudience) {
         throw new IdentityVerifyError("bad_audience", `unexpected audience ${claims.aud}`);
     }
+    if (mac)
+        await checkIdentityMac(token, macHeader, mac);
     return claims;
 };
 export const verifyGatewayIdentity = async (request, opts) => {
     const token = identityTokenFrom(request.headers);
     if (!token)
         throw new IdentityVerifyError("missing_bearer", "missing gateway identity token");
-    return verifyGatewayToken(token, opts);
+    return verifyGatewayToken(token, opts, request.headers.get(IDENTITY_MAC_HEADER));
 };
 /** Test hook: forget cached key sets. */
 export const _resetJwksCache = () => cache.clear();
