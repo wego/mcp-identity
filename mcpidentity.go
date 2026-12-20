@@ -1,6 +1,6 @@
 // Package mcpidentity verifies identity tokens issued by wego-mcp-gateway.
 //
-//	go get github.com/wego/mcp-identity@v1.0.1   // GOPRIVATE=github.com/wego/*
+//	go get github.com/wego/mcp-identity@v1.1.0   // GOPRIVATE=github.com/wego/*
 //
 //	v, err := mcpidentity.New(mcpidentity.Options{
 //	    JWKSURL:          "https://internal-mcp.wego.com/.well-known/jwks.json",
@@ -11,14 +11,22 @@
 //	id, err := v.VerifyRequest(r) // or v.Verify("Bearer <jwt>")
 //	// id.Email, id.Groups, id.MCP, id.AuthMethod: trust these.
 //
+// Optional identity MAC (PET-710): set Options.IdentityMAC to also check the
+// gateway's x-wego-identity-mac header (see IdentityMACOptions). Off by default.
+//
 // A Verifier is safe for concurrent use.
 package mcpidentity
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -29,7 +37,7 @@ import (
 )
 
 // Version of this package.
-const Version = "1.0.1"
+const Version = "1.1.0"
 
 // supportedAlgs are the JWS algs this package can verify; AllowedAlgs narrows them.
 var supportedAlgs = map[string]bool{"ES256": true, "ES384": true}
@@ -67,6 +75,155 @@ type Options struct {
 	AllowedAlgs []string
 	// HTTPClient fetches the JWKS. Defaults to a 10s-timeout client.
 	HTTPClient *http.Client
+	// IdentityMAC turns on the identity MAC check. Nil means off (v1.0.x behavior).
+	IdentityMAC *IdentityMACOptions
+}
+
+// Identity MAC modes.
+const (
+	// MACModeEnforce rejects a missing or bad MAC with code bad_mac. The default.
+	MACModeEnforce = "enforce"
+	// MACModeReport logs a warning for a missing or bad MAC and accepts. For rollout.
+	MACModeReport = "report"
+)
+
+// IdentityMACOptions configures the x-wego-identity-mac check (PET-710).
+type IdentityMACOptions struct {
+	// Keys are MAC keys by kid, base64url (padding optional), each >= 32 bytes
+	// decoded. Hold two during a rotation: either is accepted.
+	Keys map[string]string
+	// Mode is MACModeEnforce (default when empty) or MACModeReport.
+	Mode string
+	// Logf receives the one-line report-mode warning. Defaults to log.Printf.
+	Logf func(format string, args ...any)
+}
+
+// IdentityMACHeader is the header the gateway sets on every proxied request
+// for a backend with a MAC key.
+const IdentityMACHeader = "X-Wego-Identity-Mac"
+
+const (
+	macContext     = "wego-mcp-identity-mac/v1\n"
+	minMACKeyBytes = 32
+)
+
+var macKIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
+
+// decodeB64URL is a strict base64url decode, padding optional.
+func decodeB64URL(s string) ([]byte, error) {
+	return base64.RawURLEncoding.Strict().DecodeString(strings.TrimRight(s, "="))
+}
+
+func macKey(kid, keyB64URL string) ([]byte, error) {
+	if !macKIDRe.MatchString(kid) {
+		return nil, fmt.Errorf("identity MAC kid %q must match %s", kid, macKIDRe)
+	}
+	// Reject more than two '=' (TrimRight would swallow any number).
+	if strings.HasSuffix(keyB64URL, "===") {
+		return nil, fmt.Errorf("identity MAC key for kid %s is not base64url", kid)
+	}
+	raw, err := decodeB64URL(keyB64URL)
+	if err != nil {
+		return nil, fmt.Errorf("identity MAC key for kid %s is not base64url", kid)
+	}
+	if len(raw) < minMACKeyBytes {
+		return nil, fmt.Errorf("identity MAC key for kid %s must be at least %d bytes", kid, minMACKeyBytes)
+	}
+	return raw, nil
+}
+
+func macSum(key []byte, jwtStr string) []byte {
+	h := hmac.New(sha256.New, key)
+	h.Write([]byte(macContext + jwtStr))
+	return h.Sum(nil)
+}
+
+// ComputeIdentityMAC returns the x-wego-identity-mac header value for a
+// compact JWT: "v1.<kid>.<base64url(HMAC-SHA256(key, "wego-mcp-identity-mac/v1\n"
+// + jwt))>". The gateway signs with the same construction; backends rarely
+// need this outside tests.
+func ComputeIdentityMAC(jwtStr, kid, keyB64URL string) (string, error) {
+	key, err := macKey(kid, keyB64URL)
+	if err != nil {
+		return "", err
+	}
+	return "v1." + kid + "." + base64.RawURLEncoding.EncodeToString(macSum(key, jwtStr)), nil
+}
+
+type macConfig struct {
+	keys   map[string][]byte
+	report bool
+	logf   func(format string, args ...any)
+}
+
+func newMACConfig(o *IdentityMACOptions) (*macConfig, error) {
+	if o == nil {
+		return nil, nil
+	}
+	c := &macConfig{keys: map[string][]byte{}, logf: o.Logf}
+	switch o.Mode {
+	case "", MACModeEnforce:
+	case MACModeReport:
+		c.report = true
+	default:
+		return nil, fmt.Errorf("mcpidentity.New: IdentityMAC.Mode must be %q or %q", MACModeEnforce, MACModeReport)
+	}
+	if len(o.Keys) == 0 {
+		return nil, errors.New("mcpidentity.New: IdentityMAC.Keys must have at least one kid")
+	}
+	for kid, k := range o.Keys {
+		raw, err := macKey(kid, k)
+		if err != nil {
+			return nil, fmt.Errorf("mcpidentity.New: %w", err)
+		}
+		c.keys[kid] = raw
+	}
+	if c.logf == nil {
+		c.logf = log.Printf
+	}
+	return c, nil
+}
+
+// check runs the MAC check over the JWT that was just verified.
+func (c *macConfig) check(jwtStr, header string) *VerifyError {
+	kid := ""
+	verr := c.verify(jwtStr, header, &kid)
+	if verr != nil && c.report {
+		if kid == "" {
+			kid = "-"
+		}
+		// One line; never the token, key or MAC value.
+		c.logf("wego-mcp-identity: identity MAC check failed (report mode, accepted): code=%s kid=%s", verr.Code, kid)
+		return nil
+	}
+	return verr
+}
+
+func (c *macConfig) verify(jwtStr, header string, kidOut *string) *VerifyError {
+	if header == "" {
+		return &VerifyError{Code: "bad_mac", Message: "missing identity MAC header"}
+	}
+	parts := strings.Split(header, ".")
+	if len(parts) != 3 || parts[0] != "v1" {
+		return &VerifyError{Code: "malformed", Message: "malformed identity MAC header"}
+	}
+	if !macKIDRe.MatchString(parts[1]) {
+		return &VerifyError{Code: "malformed", Message: "malformed identity MAC kid"}
+	}
+	*kidOut = parts[1]
+	// 32 bytes, canonical encoding (no padding, no stray trailing bits).
+	got, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
+	if err != nil || len(got) != sha256.Size {
+		return &VerifyError{Code: "malformed", Message: "malformed identity MAC value"}
+	}
+	key, ok := c.keys[parts[1]]
+	if !ok {
+		return &VerifyError{Code: "bad_mac", Message: "unknown identity MAC kid"}
+	}
+	if !hmac.Equal(macSum(key, jwtStr), got) {
+		return &VerifyError{Code: "bad_mac", Message: "identity MAC mismatch"}
+	}
+	return nil
 }
 
 // Verifier holds a refreshing JWKS and the issuer/audience to enforce.
@@ -76,12 +233,13 @@ type Verifier struct {
 	expectedAudience string
 	skew             time.Duration
 	algs             []string
+	mac              *macConfig
 }
 
 // VerifyError is returned when a token fails verification. Code is a short
 // stable string for logs and metrics: missing_bearer, malformed, bad_alg,
 // unknown_kid, bad_signature, expired, not_yet_valid, bad_issuer,
-// bad_audience, invalid.
+// bad_audience, bad_mac, invalid.
 type VerifyError struct {
 	Code    string
 	Message string
@@ -116,6 +274,10 @@ func New(ctx context.Context, opts Options) (*Verifier, error) {
 			return nil, errors.New("mcpidentity.New: AllowedAlgs has no supported alg (ES256, ES384)")
 		}
 	}
+	mac, err := newMACConfig(opts.IdentityMAC)
+	if err != nil {
+		return nil, err
+	}
 	skew := opts.ClockSkew
 	if skew == 0 {
 		skew = 30 * time.Second
@@ -143,28 +305,44 @@ func New(ctx context.Context, opts Options) (*Verifier, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mcpidentity.New: jwks setup: %w", err)
 	}
-	return &Verifier{kf: kf, expectedIssuer: opts.ExpectedIssuer, expectedAudience: opts.ExpectedAudience, skew: skew, algs: algs}, nil
+	return &Verifier{kf: kf, expectedIssuer: opts.ExpectedIssuer, expectedAudience: opts.ExpectedAudience, skew: skew, algs: algs, mac: mac}, nil
 }
 
 // VerifyRequest reads the token from X-Wego-Identity when the upstream owns
 // Authorization (SigV4, static bearer), else from Authorization: Bearer.
+// With IdentityMAC set it also reads X-Wego-Identity-Mac.
 func (v *Verifier) VerifyRequest(r *http.Request) (*Identity, error) {
+	mac := r.Header.Get(IdentityMACHeader)
 	if t := r.Header.Get("X-Wego-Identity"); t != "" {
-		return v.VerifyToken(t)
+		return v.VerifyTokenWithMAC(t, mac)
 	}
-	return v.Verify(r.Header.Get("Authorization"))
+	return v.VerifyWithMAC(r.Header.Get("Authorization"), mac)
 }
 
-// Verify checks an Authorization header of the form "Bearer <token>".
+// Verify checks an Authorization header of the form "Bearer <token>". It has
+// no MAC header to read: with IdentityMAC set, use VerifyRequest or
+// VerifyWithMAC (this one then fails closed with bad_mac).
 func (v *Verifier) Verify(authorizationHeader string) (*Identity, error) {
+	return v.VerifyWithMAC(authorizationHeader, "")
+}
+
+// VerifyWithMAC is Verify plus the X-Wego-Identity-Mac header value.
+func (v *Verifier) VerifyWithMAC(authorizationHeader, macHeader string) (*Identity, error) {
 	if !strings.HasPrefix(authorizationHeader, "Bearer ") {
 		return nil, &VerifyError{Code: "missing_bearer", Message: "missing gateway identity bearer token"}
 	}
-	return v.VerifyToken(strings.TrimPrefix(authorizationHeader, "Bearer "))
+	return v.VerifyTokenWithMAC(strings.TrimPrefix(authorizationHeader, "Bearer "), macHeader)
 }
 
-// VerifyToken checks a bare JWT.
+// VerifyToken checks a bare JWT. With IdentityMAC set, use VerifyTokenWithMAC
+// (this one then fails closed with bad_mac).
 func (v *Verifier) VerifyToken(tokenStr string) (*Identity, error) {
+	return v.VerifyTokenWithMAC(tokenStr, "")
+}
+
+// VerifyTokenWithMAC checks a bare JWT, then (when IdentityMAC is set) the
+// X-Wego-Identity-Mac header value over that same JWT.
+func (v *Verifier) VerifyTokenWithMAC(tokenStr, macHeader string) (*Identity, error) {
 	// Check the header alg first so a disallowed alg reports bad_alg
 	// (golang-jwt reports it as a signature error).
 	unverified, _, err := jwt.NewParser().ParseUnverified(tokenStr, jwt.MapClaims{})
@@ -197,6 +375,11 @@ func (v *Verifier) VerifyToken(tokenStr string) (*Identity, error) {
 	id, err := identityFromClaims(claims)
 	if err != nil {
 		return nil, &VerifyError{Code: "malformed", Message: err.Error()}
+	}
+	if v.mac != nil {
+		if verr := v.mac.check(tokenStr, macHeader); verr != nil {
+			return nil, verr
+		}
 	}
 	return id, nil
 }
